@@ -1,0 +1,153 @@
+import os
+os.environ["HF_HUB_OFFLINE"] = "1"
+import re, json, requests
+import chromadb, time
+from langchain_groq import ChatGroq
+from langchain_core.tools import tool
+from langchain.agents import create_agent
+from sentence_transformers import SentenceTransformer, util
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+# 1. Load and prepare FAQ data (runs once)
+with open(r"C:\Users\Amir\OneDrive\Desktop\Desktop Folder\faq.txt", "r", encoding="utf-8") as f:
+    text = f.read()
+
+faq_chunks = re.split(r'\n\n(?=Q:)', text)
+
+model = SentenceTransformer("all-MiniLM-L6-v2")
+faq_embeddings = model.encode(faq_chunks)
+
+client = chromadb.Client()
+collection = client.create_collection(name="Faq_agent")
+collection.add(
+    documents=faq_chunks,
+    embeddings=faq_embeddings.tolist(),
+    ids=[str(i) for i in range(len(faq_chunks))]
+    )
+
+#-----------------------------------------| LEGAL.TXT |------------------------------------------------------------------------------------------------------------------
+
+
+with open(r"C:\Users\Amir\OneDrive\Desktop\Desktop Folder\legal.txt","r", encoding="utf-8") as f:
+    legal_text=f.read()
+
+# url="https://api.groq.com/openai/v1/chat/completions"
+# header={"Content-Type":"application/json", "Authorization":"Bearer API_KEY_HERE" }
+# body={"model": "openai/gpt-oss-20b",
+#   "messages": [{"role": "user", "content": " "}]}
+
+
+# # splitter=RecursiveCharacterTextSplitter(chunk_size=250,chunk_overlap=70)
+# splitter=RecursiveCharacterTextSplitter(chunk_size=350,chunk_overlap=70)
+# legal_chunks=splitter.split_text(legal_text)
+# metadatas=[]
+
+# for i, chunk in enumerate(legal_chunks):
+#     print(f"Chunk {i+1}: {chunk}\n")
+#     prompt=f"Extract metadata for this chunk. Reply ONLY with a raw JSON object, no markdown, no code fences, no explanation. Fields: section, topic, keywords. Chunk: {chunk}"
+#     body["messages"][0]["content"] = prompt
+#     response = requests.post(url, json=body, headers=header)
+#     legal_data = response.json()
+    
+#     if "error" in legal_data:
+#         print(f"Rate limit hit, waiting 10 seconds...")
+#         time.sleep(10)
+#         response = requests.post(url, json=body, headers=header)
+#         legal_data = response.json()
+    
+#     if "error" in legal_data:
+#         print("API ERROR:", legal_data["error"])
+#         break
+
+#     ai_metadata = legal_data["choices"][0]["message"]["content"]
+#     metadatas.append({"source": "legal.txt", "ai_metadata": ai_metadata})
+#     time.sleep(2)  # 2 second delay between each call
+#     print(f"Metadata: {ai_metadata}\n")
+
+#     legal_data = [{"chunk": legal_chunks[i], "metadata": metadatas[i]} for i in range(len(legal_chunks))]
+#     with open(r"C:\Users\Amir\OneDrive\Desktop\Desktop Folder\chunks.json", "w", encoding="utf-8") as f:
+#         json.dump(legal_data,f,indent=2)
+
+#     #(Chunks made along with there {metadatas) using LLM}
+
+#     with open(r"C:\Users\Amir\OneDrive\Desktop\Desktop Folder\chunks.json", "r", encoding="utf-8") as f:
+#         legal_data=json.load(f)
+
+#     model=SentenceTransformer("all-MiniLM-L6-v2")
+#     chunks_text=[item["chunk"] for item in legal_data]
+#     metadatas_text=[item["metadata"] for item in legal_data]
+#     legal_embeddings=model.encode(chunks_text)
+
+#     client=chromadb.Client()
+#     legal_collection=client.create_collection(name="legal_agent")
+#     legal_collection.add(documents=chunks_text,embeddings=legal_embeddings.tolist(), ids=[str(i) for i in range(len(chunks_text))], metadatas=metadatas_text)
+      
+splitter = RecursiveCharacterTextSplitter(chunk_size=350, chunk_overlap=70)
+    
+legal_chunks = splitter.split_text(legal_text)
+    
+legal_embeddings = model.encode(legal_chunks)
+
+    
+legal_collection = client.create_collection(name="legal_agent")
+    
+legal_collection.add(
+    documents=legal_chunks,
+    embeddings=legal_embeddings.tolist(),
+    ids=[str(i) for i in range(len(legal_chunks))]
+)
+
+#-----------------------------------------------------------------------------------------------------------------------------------------------------------
+
+# 2. LLM
+llm = ChatGroq(api_key="API_KEY_HERE", model="openai/gpt-oss-120b")
+
+# 3. Tools
+@tool
+def search_faq(question: str) -> str:
+    """Search the TechFlow FAQ document for answers about account, billing, and support questions."""
+    embed_q = model.encode(question)
+    similarity = util.cos_sim(embed_q, faq_embeddings)
+    if similarity.max().item() < 0.3:
+        return "Not found in FAQ"
+    results = collection.query(query_embeddings=[embed_q.tolist()], n_results=2)
+    return "\n\n".join(results["documents"][0])
+
+@tool
+def search_legal(question: str) -> str:
+    """Search the TechFlow legal document for answers about terms, privacy, and legal policies."""
+    embed_l = model.encode(question)
+    similarity = util.cos_sim(embed_l, legal_embeddings)
+    if similarity.max().item() < 0.3:
+        return "Not found in Legal"
+    results = legal_collection.query(query_embeddings=[embed_l.tolist()], n_results=2)
+    return "\n\n".join(results["documents"][0])  
+
+@tool
+def save_to_file(text: str) -> str:
+    """Save text to a file on the desktop."""
+    with open(r"C:\Users\Amir\OneDrive\Desktop\Desktop Folder\agent_output.txt", "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+    return "Saved successfully."
+
+tools = [search_faq, search_legal, save_to_file]
+
+# 4. Agent (must come BEFORE invoke)
+agent = create_agent(
+    llm,
+    tools,
+    system_prompt="""You are a TechFlow support assistant.
+    Rules:
+    1. Answer ONLY from tool results. Never use your own knowledge.
+    2. Always call search_faq and/or search_legal before answering.
+    3. If both tools return 'Not found', reply: 'I couldn't find that in the TechFlow documents.' Do not save anything.
+    4. Only call save_to_file when the user asks you to save, and only save text that came from the tools."""
+)
+
+# 5. Run it
+result = agent.invoke({
+    "messages": [{"role": "user", "content": "What is the uptime guarantee?"}]
+})
+
+for msg in result["messages"]:
+    print(type(msg).__name__, "->", msg.content or msg.tool_calls)
